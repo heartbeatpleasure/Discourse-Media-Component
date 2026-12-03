@@ -636,6 +636,13 @@ function loadScriptOnce(url, integrity = "") {
   return p;
 }
 
+// Firefox Android can expose native HLS as well as MSE. Do not apply this
+// compatibility path to desktop Firefox, Firefox on iOS, or Chromium.
+function isFirefoxOnAndroid() {
+  const ua = typeof navigator === "undefined" ? "" : navigator.userAgent || "";
+  return /\bAndroid\b/i.test(ua) && /\bFirefox\/\d/i.test(ua);
+}
+
 function canPlayNativeHls(videoEl) {
   try {
     return !!videoEl?.canPlayType && videoEl.canPlayType(HLS_MIME) !== "";
@@ -5322,12 +5329,17 @@ async togglePreviewPlayback(e) {
     // HLS: use native support when available, otherwise hls.js.
     if (mt === "video" && this._isHlsUrl(this.previewStreamUrl)) {
       if (!this._previewSourceAttached) {
+        const sourceUrl = this.previewStreamUrl;
         let ok = false;
         try {
-          ok = await this._attachHlsToPreview(this.previewStreamUrl);
+          ok = await this._attachHlsToPreview(sourceUrl);
         } catch {
           ok = false;
         }
+
+        // The script may load asynchronously, including on Firefox Android
+        // devices that previously attached native HLS immediately.
+        if (!this.previewOpen || this._previewMediaEl !== el || this.previewStreamUrl !== sourceUrl) return;
 
         if (!ok) {
           // If HLS cannot be attached (no native support, hls.js blocked, fatal manifest error),
@@ -5668,6 +5680,18 @@ toggleImageFullscreen(e) {
     return this._themeSettingEnabled("hls_conservative_buffering_enabled", true);
   }
 
+  _hlsFirefoxAndroidCompatibilityEnabled() {
+    return isFirefoxOnAndroid() &&
+      this._themeSettingEnabled("hls_firefox_android_compatibility_mode", true);
+  }
+
+  _hlsActiveBufferGuardEnabled() {
+    // Keep hls.js's configured buffer caps, but avoid aborting/restarting its
+    // fragment loader and transmuxer during normal Firefox Android playback.
+    return this._hlsConservativeBufferingEnabled() &&
+      !this._hlsFirefoxAndroidCompatibilityEnabled();
+  }
+
   _hlsStopLoadOnPauseEnabled() {
     return this._themeSettingEnabled("hls_stop_load_on_pause", true);
   }
@@ -5757,7 +5781,7 @@ toggleImageFullscreen(e) {
   }
 
   _startPreviewHlsBufferGuardTimer() {
-    if (!this._hlsConservativeBufferingEnabled()) return;
+    if (!this._hlsActiveBufferGuardEnabled()) return;
     if (!this._previewHls || !this._previewIsHls) return;
     if (this._previewHlsBufferGuardTimer) return;
 
@@ -5767,7 +5791,7 @@ toggleImageFullscreen(e) {
   }
 
   _enforcePreviewHlsBufferGuard({ forceResume = false } = {}) {
-    if (!this._hlsConservativeBufferingEnabled()) return;
+    if (!this._hlsActiveBufferGuardEnabled()) return;
     if (!this._previewHls || !this._previewIsHls) return;
 
     const el = this._previewMediaEl;
@@ -5885,16 +5909,35 @@ toggleImageFullscreen(e) {
     if (!el || !url) return false;
 
     const preferNative = !!this._getThemeSetting("hls_prefer_native", true);
-    if (preferNative && canPlayNativeHls(el)) {
-      // Safari/iOS
+    const nativeAvailable = preferNative && canPlayNativeHls(el);
+    const androidCompatibility = this._hlsFirefoxAndroidCompatibilityEnabled();
+    const debug = !!this._getThemeSetting("hls_debug", false);
+    const attachNative = () => {
       this._destroyPreviewHls();
       el.src = url;
       this._previewSourceAttached = true;
+      mediaGalleryDebugLog(debug, "Native HLS playback");
       return true;
+    };
+
+    if (nativeAvailable && !androidCompatibility) {
+      return attachNative();
     }
 
-    // Load hls.js for browsers without native support.
-    const debug = !!this._getThemeSetting("hls_debug", false);
+    // Prefer hls.js on Firefox Android so its buffer policy also applies when
+    // Gecko reports native HLS support. If an approved script is unavailable,
+    // retain the original native-HLS path (never force a direct MP4 stream).
+    const nativeFallback = androidCompatibility && nativeAvailable;
+    const isCurrentPreview = () => this.previewOpen &&
+      this._previewMediaEl === el && this.previewStreamUrl === url;
+    if (androidCompatibility) {
+      mediaGalleryDebugLog(debug, "Firefox Android HLS compatibility mode", {
+        activeBufferGuard: false,
+        nativeFallback,
+      });
+    }
+
+    // Load hls.js for browsers without native support, or Android compatibility.
     const hlsUrl = this._getThemeSetting("hls_js_url", DEFAULT_HLS_JS_URL);
     const fallbackUrls = this._getThemeSetting("hls_js_fallback_urls", "");
     const allowedPrefixes = this._getThemeSetting("hls_js_allowed_url_prefixes", DEFAULT_HLS_JS_ALLOWED_URL_PREFIXES);
@@ -5903,6 +5946,7 @@ toggleImageFullscreen(e) {
     const candidates = hlsScriptCandidates(hlsUrl, fallbackUrls);
 
     if (integrity === null) {
+      if (nativeFallback) return attachNative();
       this.errorMessage =
         "HLS playback is blocked because the configured hls.js integrity value is invalid. Use a sha256-, sha384-, or sha512- Subresource Integrity value, or leave the field empty to disable integrity checking.";
       mediaGalleryDebugLog(debug, "Invalid hls.js integrity setting");
@@ -5910,6 +5954,7 @@ toggleImageFullscreen(e) {
     }
 
     if (!candidates.length) {
+      if (nativeFallback) return attachNative();
       this.errorMessage =
         "HLS playback needs hls.js in this browser, but no hls.js URL is configured.";
       mediaGalleryDebugLog(debug, "No hls.js candidates configured", { hlsUrl, fallbackUrls });
@@ -5918,6 +5963,7 @@ toggleImageFullscreen(e) {
 
     let lastLoadError = null;
     let attemptedAllowedCandidate = false;
+    let supportedHls = null;
 
     for (const candidate of candidates) {
       if (!hlsScriptUrlAllowed(candidate, allowedPrefixes)) {
@@ -5933,7 +5979,9 @@ toggleImageFullscreen(e) {
           integrityEnabled: !!integrity,
         });
         await loadScriptOnce(candidate, integrity);
+        if (!isCurrentPreview()) return false;
       } catch (e) {
+        if (!isCurrentPreview()) return false;
         lastLoadError = e;
         mediaGalleryDebugLog(debug, "Failed to load hls.js candidate", candidate, e?.message || e);
         continue;
@@ -5941,6 +5989,7 @@ toggleImageFullscreen(e) {
 
       const CandidateHls = window?.Hls;
       if (CandidateHls?.isSupported?.()) {
+        supportedHls = CandidateHls;
         mediaGalleryDebugLog(debug, "hls.js ready", CandidateHls.version || "unknown");
         break;
       }
@@ -5948,9 +5997,12 @@ toggleImageFullscreen(e) {
       mediaGalleryDebugLog(debug, "hls.js candidate loaded but Hls.isSupported() is false", candidate);
     }
 
-    const Hls = window?.Hls;
+    // For the new compatibility path, use only a successfully loaded, allowed
+    // candidate. Do not use a pre-existing global after a failed SRI check.
+    const Hls = androidCompatibility ? supportedHls : window?.Hls;
     if (!Hls || !Hls.isSupported?.()) {
-      // No HLS support (and no native support, otherwise we would have returned earlier).
+      if (nativeFallback) return attachNative();
+      // No usable HLS player under the current configuration.
       if (attemptedAllowedCandidate && integrity && lastLoadError) {
         this.errorMessage =
           "This video cannot be played right now. The secure video player could not be loaded because its Subresource Integrity (SRI) check failed. Please refresh the page and try again. If the problem continues, contact the administrators and include a screenshot of this message.";
@@ -5964,10 +6016,17 @@ toggleImageFullscreen(e) {
     }
 
     this._destroyPreviewHls();
-    const hls = new Hls(this._previewHlsConfig(debug));
-    this._previewHls = hls;
-
-    hls.attachMedia(el);
+    let hls;
+    try {
+      hls = new Hls(this._previewHlsConfig(debug));
+      this._previewHls = hls;
+      hls.attachMedia(el);
+    } catch (e) {
+      // A reported MSE capability does not guarantee successful initialization.
+      // Fall back only to the same native HLS source previously allowed here.
+      if (nativeFallback) return attachNative();
+      throw e;
+    }
     hls.on(Hls.Events.MEDIA_ATTACHED, () => {
       try {
         hls.loadSource(url);
@@ -6572,7 +6631,9 @@ toggleImageFullscreen(e) {
           this._clearPreviewMediaSource();
 
           if (this._isHlsUrl(this.previewStreamUrl)) {
-            await this._attachHlsToPreview(this.previewStreamUrl);
+            const sourceUrl = this.previewStreamUrl;
+            await this._attachHlsToPreview(sourceUrl);
+            if (!this.previewOpen || this._previewMediaEl !== el || this.previewStreamUrl !== sourceUrl) return;
           } else {
             el.src = this.previewStreamUrl;
             this._previewSourceAttached = true;

@@ -71,6 +71,14 @@ hls_conservative_buffering_enabled:
     en: "Limit hls.js forward/back buffer for protected HLS playback. Helps prevent Firefox from fetching the entire video after playback starts."
     nl: "Beperk de hls.js vooruit/terug buffer voor beschermde HLS playback. Helpt voorkomen dat Firefox de hele video ophaalt nadat playback start."
 
+# Keep conservative hls.js buffering but avoid repeated loader resets on Firefox Android.
+hls_firefox_android_compatibility_mode:
+  default: true
+  type: bool
+  description:
+    en: "For Firefox on Android only, prefer hls.js when available and disable the active stop/start buffer guard. Existing hls.js buffer limits and pause handling remain active. Native HLS remains a fallback when allowed and hls.js is unavailable. Disable to restore the previous playback behavior."
+    nl: "Geef alleen op Firefox voor Android de voorkeur aan hls.js indien beschikbaar en schakel de actieve stop/start-bufferbewaking uit. De bestaande hls.js-bufferlimieten en pauzeafhandeling blijven actief. Native HLS blijft een terugvaloptie indien toegestaan en hls.js niet beschikbaar is. Schakel uit om het eerdere afspeelgedrag te herstellen."
+
 hls_stop_load_on_pause:
   default: true
   type: bool
